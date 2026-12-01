@@ -25,7 +25,10 @@
 **********************************************************************/
 package com.trekglobal.idempiere.rest.api.v1.resource.impl;
 
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -38,12 +41,14 @@ import javax.ws.rs.core.Response;
 import javax.ws.rs.core.Response.ResponseBuilder;
 import javax.ws.rs.core.Response.Status;
 
+import org.adempiere.exceptions.AdempiereException;
 import org.compiere.model.DataStatusEvent;
 import org.compiere.model.DataStatusListener;
 import org.compiere.model.GridField;
 import org.compiere.model.GridTab;
 import org.compiere.model.GridWindow;
 import org.compiere.model.MField;
+import org.compiere.model.MColumn;
 import org.compiere.model.MPInstance;
 import org.compiere.model.MProcess;
 import org.compiere.model.MQuery;
@@ -340,7 +345,9 @@ public class WindowResourceImpl implements WindowResource {
 		for(int i = 0; i < gridWindow.getTabCount(); i++) {
 			GridTab gridTab = gridWindow.getTab(i);
 			if (gridTab.getTabLevel()==0) {
-				QueryResult queryResult = query(gridTab, filter, sortColumn, pageNo);
+				if (!gridWindow.isTabInitialized(i))
+					gridWindow.initTab(i);
+				QueryResult queryResult = queryWindowRecords(gridTab, filter, sortColumn, pageNo);
 				JsonObject json = new JsonObject();
 				json.addProperty("page-count", queryResult.pageCount);
 				json.addProperty("page-size", queryResult.pageSize);
@@ -775,6 +782,238 @@ public class WindowResourceImpl implements WindowResource {
 		return queryResult;
 	}
 	
+	/**
+	 * Level-0 window list: page in SQL, with the tab where clause as the
+	 * server-side row boundary and an OData filter as a bound restriction.
+	 */
+	private QueryResult queryWindowRecords(GridTab gridTab, String filter, String sortColumn, int pageNo) {
+		IGridTabSerializer serializer = IGridTabSerializer.getGridTabSerializer(gridTab.getAD_Tab_UU());
+		String tableName = gridTab.getTableName();
+		String keyColumn = gridTab.getTableModel().getKeyColumnName();
+
+		String tabWhere = null;
+		String rawTabWhere = gridTab.getWhereClause();
+		if (!Util.isEmpty(rawTabWhere, true)) {
+			if (rawTabWhere.indexOf('@') == -1) {
+				tabWhere = rawTabWhere;
+			} else {
+				tabWhere = Env.parseContext(Env.getCtx(), gridTab.getVO().WindowNo, rawTabWhere, false);
+				if (tabWhere == null || tabWhere.trim().length() == 0)
+					tabWhere = "2=3"; // fail closed, same as GridTable
+			}
+		}
+
+		List<Object> parameters = new ArrayList<>();
+		String clientWhere = null;
+		if (!Util.isEmpty(filter, true)) {
+			IQueryConverter converter = IQueryConverter.getQueryConverter("DEFAULT");
+			ConvertedQuery convertedStatement = converter.convertStatement(tableName, filter);
+			clientWhere = convertedStatement.getWhereClause();
+			for (Object parameter : convertedStatement.getParameters()) {
+				if (parameter instanceof Boolean)
+					parameters.add(((Boolean) parameter).booleanValue() ? "Y" : "N");
+				else
+					parameters.add(parameter);
+			}
+		}
+
+		StringBuilder where = new StringBuilder();
+		if (!Util.isEmpty(tabWhere, true))
+			where.append("(").append(tabWhere).append(")");
+		if (!Util.isEmpty(clientWhere, true)) {
+			if (where.length() > 0)
+				where.append(" AND ");
+			where.append("(").append(clientWhere).append(")");
+		}
+		String whereClause = where.length() == 0 ? null : where.toString();
+
+		Query countQuery = new Query(Env.getCtx(), tableName, whereClause, null)
+				.setApplyAccessFilter(true, false);
+		if (!parameters.isEmpty())
+			countQuery.setParameters(parameters);
+		int rowCount = countQuery.count();
+
+		int pageSize = DEFAULT_PAGE_SIZE;
+		int pageCount = rowCount == 0 ? 1 : (int) Math.ceil(rowCount / (double) pageSize);
+		if (pageNo < 0)
+			pageNo = 0;
+
+		QueryResult queryResult = new QueryResult();
+		queryResult.jsonArray = new JsonArray();
+		queryResult.rowCount = rowCount;
+		queryResult.pageNo = pageNo;
+		queryResult.pageCount = pageCount;
+		queryResult.pageSize = pageSize;
+
+		if (rowCount == 0 || pageNo >= pageCount)
+			return queryResult;
+
+		boolean singleKey = hasSingleKeyColumn(tableName) && !Util.isEmpty(keyColumn, true)
+				&& !keyColumn.endsWith("_UU");
+		String orderBy = getWindowOrderBy(gridTab, sortColumn, singleKey ? keyColumn : null);
+
+		if (!singleKey) {
+			// No single unique key (view or composite key): page with GridTab,
+			// bounded by the end of the requested page.
+			String restriction = bindFilterParameters(clientWhere, parameters);
+			MQuery gridTabQuery = new MQuery(tableName);
+			if (!Util.isEmpty(restriction, true))
+				gridTabQuery.addRestriction(restriction);
+			gridTab.getTableModel().setOrderClause(orderBy);
+			gridTab.setQuery(gridTabQuery);
+			int endRow = (pageNo + 1) * pageSize;
+			gridTab.query(false, 0, endRow);
+			serializeRows(gridTab, serializer, pageNo * pageSize, Math.min(endRow, gridTab.getRowCount()), queryResult.jsonArray);
+			return queryResult;
+		}
+
+		List<Integer> pageIds = listPageKeys(tableName, keyColumn, whereClause, parameters, orderBy, pageNo, pageSize);
+		if (pageIds.isEmpty())
+			return queryResult;
+
+		StringBuilder ids = new StringBuilder();
+		for (Integer id : pageIds) {
+			if (ids.length() > 0)
+				ids.append(',');
+			ids.append(id);
+		}
+
+		MQuery pageMQuery = new MQuery(tableName);
+		pageMQuery.addRestriction(keyColumn + " IN (" + ids + ")");
+		gridTab.getTableModel().setOrderClause(orderBy);
+		gridTab.setQuery(pageMQuery);
+		gridTab.query(false);
+		serializeRows(gridTab, serializer, 0, gridTab.getRowCount(), queryResult.jsonArray);
+		return queryResult;
+	}
+
+	private boolean hasSingleKeyColumn(String tableName) {
+		MTable table = MTable.get(Env.getCtx(), tableName);
+		if (table == null)
+			return false;
+		int keyCount = 0;
+		for (MColumn column : table.getColumns(false)) {
+			if (column.isKey()) {
+				keyCount++;
+				if (keyCount > 1)
+					return false;
+			}
+		}
+		return keyCount == 1;
+	}
+
+	private void serializeRows(GridTab gridTab, IGridTabSerializer serializer, int startRow, int endRow, JsonArray jsonArray) {
+		for (int row = startRow; row < endRow; row++) {
+			gridTab.setCurrentRow(row);
+			JsonObject jsonObject = serializer.toJson(gridTab);
+			jsonObject.addProperty("slug", TypeConverterUtils.slugify(gridTab.getName()));
+			jsonArray.add(jsonObject);
+		}
+	}
+
+	/**
+	 * GridTab only accepts an MQuery, which cannot bind parameters. Inline the
+	 * converter's values as typed SQL literals: the where clause is generated
+	 * by the converter, and the values are escaped by DB.TO_STRING/TO_DATE.
+	 */
+	private String bindFilterParameters(String whereClause, List<Object> parameters) {
+		if (Util.isEmpty(whereClause, true))
+			return null;
+		StringBuilder sql = new StringBuilder();
+		int parameterIndex = 0;
+		for (int i = 0; i < whereClause.length(); i++) {
+			char c = whereClause.charAt(i);
+			if (c != '?') {
+				sql.append(c);
+				continue;
+			}
+			if (parameterIndex >= parameters.size())
+				throw new IDempiereRestException("Invalid filter parameters", Status.BAD_REQUEST);
+			sql.append(toSqlLiteral(parameters.get(parameterIndex++)));
+		}
+		if (parameterIndex != parameters.size())
+			throw new IDempiereRestException("Invalid filter parameters", Status.BAD_REQUEST);
+		return sql.toString();
+	}
+
+	private String toSqlLiteral(Object parameter) {
+		if (parameter == null)
+			return "NULL";
+		if (parameter instanceof Number)
+			return parameter.toString();
+		if (parameter instanceof Timestamp)
+			return DB.TO_DATE((Timestamp) parameter);
+		if (parameter instanceof java.util.Date)
+			return DB.TO_DATE(new Timestamp(((java.util.Date) parameter).getTime()));
+		return DB.TO_STRING(parameter.toString());
+	}
+
+	/**
+	 * Fetch only the key values of one page, with the same where clause,
+	 * role access and SQL order as the exact count.
+	 */
+	private List<Integer> listPageKeys(String tableName, String keyColumn, String whereClause,
+			List<Object> parameters, String orderBy, int pageNo, int pageSize) {
+		StringBuilder select = new StringBuilder("SELECT ").append(keyColumn)
+				.append(" FROM ").append(tableName);
+		if (!Util.isEmpty(whereClause, true))
+			select.append(" WHERE ").append(whereClause);
+		String sql = MRole.getDefault().addAccessSQL(select.toString(), tableName, MRole.SQL_FULLYQUALIFIED, MRole.SQL_RO);
+		if (!Util.isEmpty(orderBy, true))
+			sql = sql + " ORDER BY " + orderBy;
+		sql = DB.getDatabase().addPagingSQL(sql, pageNo * pageSize + 1, (pageNo + 1) * pageSize);
+
+		List<Integer> ids = new ArrayList<>();
+		PreparedStatement pstmt = null;
+		ResultSet rs = null;
+		try {
+			pstmt = DB.prepareStatement(sql, null);
+			DB.setParameters(pstmt, parameters);
+			rs = pstmt.executeQuery();
+			while (rs.next())
+				ids.add(rs.getInt(1));
+		} catch (SQLException e) {
+			throw new AdempiereException(e);
+		} finally {
+			DB.close(rs, pstmt);
+		}
+		return ids;
+	}
+
+	/**
+	 * SQL ORDER BY for a window list page. An unknown sort column is ignored,
+	 * as before. The key column is the tiebreaker so pages do not overlap.
+	 */
+	private String getWindowOrderBy(GridTab gridTab, String sortColumn, String keyColumn) {
+		String orderBy = null;
+		if (!Util.isEmpty(sortColumn, true)) {
+			boolean ascending = true;
+			if (sortColumn.startsWith("!")) {
+				sortColumn = sortColumn.substring(1);
+				ascending = false;
+			}
+			GridField[] fields = gridTab.getTableModel().getFields();
+			for (GridField field : fields) {
+				if (field.getColumnName().equals(sortColumn)) {
+					String column = field.isVirtualColumn() ? field.getColumnSQL(true) : field.getColumnName();
+					orderBy = column + (ascending ? " ASC" : " DESC");
+					break;
+				}
+			}
+		}
+		if (orderBy == null)
+			orderBy = gridTab.getVO().OrderByClause;
+		if (!Util.isEmpty(orderBy, true) && orderBy.indexOf('@') != -1) {
+			String parsed = Env.parseContext(Env.getCtx(), gridTab.getVO().WindowNo, orderBy, false);
+			orderBy = parsed;
+		}
+		if (Util.isEmpty(orderBy, true))
+			orderBy = Util.isEmpty(keyColumn, true) ? null : keyColumn + " ASC";
+		else if (!Util.isEmpty(keyColumn, true) && !orderBy.toLowerCase().contains(keyColumn.toLowerCase()))
+			orderBy = orderBy + ", " + keyColumn + " ASC";
+		return orderBy;
+	}
+
 	private class QueryResult {
 		JsonArray jsonArray;
 		int rowCount;
