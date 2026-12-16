@@ -200,15 +200,32 @@ public class ProcessResourceImpl implements ProcessResource {
 		
 		Gson gson = new GsonBuilder().create();
 		JsonObject jsonObject = gson.fromJson(jsonText, JsonObject.class);
-		MPInstance pInstance = Process.createPInstance(process, jsonObject, false);
-		
-		ProcessInfo processInfo = Process.createProcessInfo(process, pInstance, jsonObject);
-		
-		ServerProcessCtl.process(processInfo, null);
-		
-		JsonObject processInfoJson = Process.toJsonObject(processInfo, processSlug);
-		
-		return Response.ok(processInfoJson.toString()).build();
+		MPInstance pInstance = Process.claimProcessInstance(process, jsonObject, false);
+		if (pInstance == null)
+			return concurrencyConflict(processSlug);
+
+		try {
+			ProcessInfo processInfo = Process.createProcessInfo(process, pInstance, jsonObject);
+			ServerProcessCtl.process(processInfo, null);
+			JsonObject processInfoJson = Process.toJsonObject(processInfo, processSlug);
+			return Response.ok(processInfoJson.toString()).build();
+		} finally {
+			Process.releaseProcessInstance(Env.getCtx(), pInstance.getAD_PInstance_ID());
+		}
+	}
+
+	/**
+	 * 409 Conflict is the documented response for an Allow Concurrent Execution rejection.
+	 */
+	private Response concurrencyConflict(String processSlug) {
+		String message = Msg.getMsg(Env.getCtx(), "ProcessAlreadyRunning");
+		if (Util.isEmpty(message, true) || "ProcessAlreadyRunning".equals(message))
+			message = "Another instance of this process is already running, please wait until it finishes to run it again.";
+		return Response.status(Status.CONFLICT)
+				.entity(new ErrorBuilder().status(Status.CONFLICT).title("Process already running")
+						.append(message).append(" (").append(processSlug).append(")")
+						.build().toString())
+				.build();
 	}
 
 	@Override
@@ -271,15 +288,23 @@ public class ProcessResourceImpl implements ProcessResource {
 		
 		Gson gson = new GsonBuilder().create();
 		JsonObject jsonObject = gson.fromJson(jsonText, JsonObject.class);
-		MPInstance pInstance = Process.createPInstance(process, jsonObject, true);
-		ProcessInfo processInfo = Process.createProcessInfo(process, pInstance, jsonObject);
-		
-		int AD_User_ID = Env.getAD_User_ID(Env.getCtx());
-		MPInstance.publishChangedEvent(AD_User_ID);
-		Adempiere.getThreadPoolExecutor().schedule(new BackgroundJobRunnable(Env.getCtx(), processInfo), 1000, TimeUnit.MILLISECONDS);
-		
-		JsonObject instanceJson = toJsonObject(pInstance);
-		return Response.ok(instanceJson.toString()).build();
+		MPInstance pInstance = Process.claimProcessInstance(process, jsonObject, true);
+		if (pInstance == null)
+			return concurrencyConflict(processSlug);
+
+		boolean scheduled = false;
+		try {
+			ProcessInfo processInfo = Process.createProcessInfo(process, pInstance, jsonObject);
+			JsonObject instanceJson = toJsonObject(pInstance);
+			int AD_User_ID = Env.getAD_User_ID(Env.getCtx());
+			Adempiere.getThreadPoolExecutor().schedule(new BackgroundJobRunnable(Env.getCtx(), processInfo), 1000, TimeUnit.MILLISECONDS);
+			scheduled = true;
+			MPInstance.publishChangedEvent(AD_User_ID);
+			return Response.ok(instanceJson.toString()).build();
+		} finally {
+			if (!scheduled)
+				Process.releaseProcessInstance(Env.getCtx(), pInstance.getAD_PInstance_ID());
+		}
 	}
 	
 	private JsonObject toJsonObject(MPInstance instance) {
@@ -325,21 +350,21 @@ public class ProcessResourceImpl implements ProcessResource {
 				ServerContext.dispose();
 			}
 		}
-		
+
 		private void doRun()
 		{			
-			m_pi.setIsBatch(true);
-			m_pi.setPrintPreview(true);
-			
-			MPInstance instance = new MPInstance(m_ctx, m_pi.getAD_PInstance_ID(), null);
-			String notificationType = instance.getNotificationType();
-			boolean sendEmail = notificationType.equals(MPInstance.NOTIFICATIONTYPE_EMail) || notificationType.equals(MPInstance.NOTIFICATIONTYPE_EMailPlusNotice);
-			boolean createNotice = notificationType.equals(MPInstance.NOTIFICATIONTYPE_Notice) || notificationType.equals(MPInstance.NOTIFICATIONTYPE_EMailPlusNotice);
-			
-			int AD_Client_ID = Env.getAD_Client_ID(m_ctx);
 			int AD_User_ID = Env.getAD_User_ID(m_ctx);
-			
 			try {
+				m_pi.setIsBatch(true);
+				m_pi.setPrintPreview(true);
+
+				MPInstance instance = new MPInstance(m_ctx, m_pi.getAD_PInstance_ID(), null);
+				String notificationType = instance.getNotificationType();
+				boolean sendEmail = notificationType.equals(MPInstance.NOTIFICATIONTYPE_EMail) || notificationType.equals(MPInstance.NOTIFICATIONTYPE_EMailPlusNotice);
+				boolean createNotice = notificationType.equals(MPInstance.NOTIFICATIONTYPE_Notice) || notificationType.equals(MPInstance.NOTIFICATIONTYPE_EMailPlusNotice);
+
+				int AD_Client_ID = Env.getAD_Client_ID(m_ctx);
+
 				MProcess process = new MProcess(m_ctx, m_pi.getAD_Process_ID(), null);	
 				if (process.isReport() && process.getJasperReport() != null) {
 					if (!Util.isEmpty(process.getJasperReport())) 
@@ -355,7 +380,7 @@ public class ProcessResourceImpl implements ProcessResource {
 							m_pi.setExportFileExtension("pdf");
 					}
 				}
-				
+
 				List<File> files = new ArrayList<>();
 				ServerProcessCtl.process(m_pi, null);
 				ProcessInfoUtil.setLogFromDB(m_pi);
@@ -366,24 +391,24 @@ public class ProcessResourceImpl implements ProcessResource {
 					{
 						files.add(m_pi.getPDFReport());
 					}
-					
+
 					if (m_pi.isExport() && m_pi.getExportFile() != null)
 						files.add(m_pi.getExportFile());										
 				}
-				
+
 				if (sendEmail)
 				{
 					MClient client = MClient.get(m_ctx, AD_Client_ID);
 					client.sendEMailAttachments(AD_User_ID, process.get_Translation("Name", Env.getAD_Language(Env.getCtx())), m_pi.getSummary() + " " + m_pi.getLogInfo(), files);
 				}
-				
+
 				if (createNotice)
 				{
 					MNote note = new MNote(m_ctx, "BackgroundJob", AD_User_ID, null);
 					note.setTextMsg(process.get_Translation("Name", Env.getAD_Language(Env.getCtx())) + "\n" + m_pi.getSummary());
 					note.setRecord(MPInstance.Table_ID, m_pi.getAD_PInstance_ID());
 					note.saveEx();
-					
+
 					MAttachment attachment = null;
 					if (files.size() > 0)
 					{
@@ -404,11 +429,9 @@ public class ProcessResourceImpl implements ProcessResource {
 					il.saveEx();
 				}
 			} catch (Exception e) {
-				CLogger.getCLogger(getClass()).log(Level.SEVERE, e.getLocalizedMessage());				
+				CLogger.getCLogger(getClass()).log(Level.SEVERE, e.getLocalizedMessage());
 			} finally {
-				instance.setIsProcessing(false);
-				instance.saveEx();
-				
+				Process.releaseProcessInstance(m_ctx, m_pi.getAD_PInstance_ID());
 				MPInstance.publishChangedEvent(AD_User_ID);
 			}
 		}

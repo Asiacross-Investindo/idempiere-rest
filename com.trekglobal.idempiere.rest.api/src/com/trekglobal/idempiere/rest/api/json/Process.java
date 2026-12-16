@@ -34,19 +34,25 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.sql.Timestamp;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Properties;
+import java.util.logging.Level;
 
 import org.adempiere.exceptions.AdempiereException;
 import org.apache.commons.codec.binary.Base64;
 import org.apache.commons.codec.binary.StringUtils;
 import org.compiere.model.GridField;
 import org.compiere.model.GridFieldVO;
+import org.compiere.model.I_AD_PInstance_Para;
 import org.compiere.model.MPInstance;
 import org.compiere.model.MPInstancePara;
 import org.compiere.model.MProcess;
 import org.compiere.model.MProcessPara;
 import org.compiere.model.MTable;
+import org.compiere.model.Query;
 import org.compiere.print.MPrintFormat;
 import org.compiere.process.ProcessInfo;
 import org.compiere.process.ProcessInfoLog;
@@ -56,6 +62,7 @@ import org.compiere.util.DB;
 import org.compiere.util.DisplayType;
 import org.compiere.util.Env;
 import org.compiere.util.Msg;
+import org.compiere.util.Trx;
 import org.compiere.util.Util;
 import org.idempiere.distributed.IClusterService;
 
@@ -90,9 +97,36 @@ public class Process {
 	 * @return MPInstance
 	 */
 	public static MPInstance createPInstance(MProcess process, JsonObject jsonObject, boolean runAsJob) {
-		MPInstance pInstance = new MPInstance(process, 0, 0, null);
-		MPInstancePara[] iParams = pInstance.getParameters();
-		for(MPInstancePara iParam : iParams) {
+		return createPInstance(process, jsonObject, runAsJob, null);
+	}
+
+	/**
+	 * @param process
+	 * @param jsonObject process instance configs
+	 * @param runAsJob
+	 * @param trxName transaction
+	 * @return MPInstance
+	 */
+	public static MPInstance createPInstance(MProcess process, JsonObject jsonObject, boolean runAsJob, String trxName) {
+		int[] recordInfo = getRecordInfo(jsonObject);
+		MPInstance pInstance = new MPInstance(process.getCtx(), 0, null);
+		pInstance.set_TrxName(trxName);
+		pInstance.setAD_Process_ID(process.getAD_Process_ID());
+		pInstance.setAD_Table_ID(recordInfo[1]);
+		pInstance.setRecord_ID(recordInfo[0]);
+		pInstance.setAD_User_ID(Env.getAD_User_ID(process.getCtx()));
+		pInstance.saveEx();
+
+		List<MPInstancePara> parameterList = new ArrayList<>();
+		for (MProcessPara processPara : process.getParameters()) {
+			MPInstancePara iParam = new MPInstancePara(pInstance, processPara.getSeqNo());
+			iParam.setParameterName(processPara.getColumnName());
+			iParam.setInfo(processPara.getName());
+			iParam.saveEx();
+			parameterList.add(iParam);
+		}
+
+		for(MPInstancePara iParam : parameterList) {
 			MProcessPara processPara = process.getParameter(iParam.getParameterName());
 			String columnName = processPara.getColumnName();
 			String propertyName = TypeConverterUtils.toPropertyName(columnName);
@@ -141,7 +175,6 @@ public class Process {
 		
 		if (runAsJob) {
 			pInstance.setIsRunAsJob(true);
-			pInstance.setIsProcessing(true);
 			JsonElement notificationTypeElement= jsonObject.get("notification-type");
 			if (notificationTypeElement != null && notificationTypeElement.isJsonPrimitive()) {
 				String notificationType = notificationTypeElement.getAsString();
@@ -159,9 +192,105 @@ public class Process {
 
 		return pInstance;
 	}
-	
+
 	/**
-	 * 
+	 * Atomically claim a new processing instance after checking the process Allow Concurrent Execution policy.
+	 * @param process process
+	 * @param jsonObject process instance configs
+	 * @param runAsJob run as background job
+	 * @return claimed instance, or null when concurrent execution is not allowed
+	 */
+	public static MPInstance claimProcessInstance(MProcess process, JsonObject jsonObject, boolean runAsJob) {
+		String trxName = Trx.createTrxName("RestProcess");
+		Trx trx = Trx.get(trxName, true);
+		boolean committed = false;
+		try {
+			// serialize the policy check and claim on the process row
+			new Query(Env.getCtx(), MProcess.Table_Name, "AD_Process_ID=?", trxName)
+					.setParameters(process.getAD_Process_ID())
+					.setForUpdate(true)
+					.first();
+
+			MPInstance pInstance = createPInstance(process, jsonObject, runAsJob, trxName);
+			ProcessInfo processInfo = createProcessInfo(process, pInstance, jsonObject);
+			MPInstancePara[] parameters = getParameters(pInstance, trxName);
+			if (processInfo.isProcessRunning(parameters))
+				return null;
+
+			pInstance.setIsProcessing(true);
+			pInstance.saveEx();
+			trx.commit(true);
+			committed = true;
+			return pInstance;
+		} catch (Exception e) {
+			if (e instanceof RuntimeException)
+				throw (RuntimeException)e;
+			throw new AdempiereException(e);
+		} finally {
+			if (!committed) {
+				try {
+					trx.rollback(true);
+				} catch (Exception e) {
+					classLog.log(Level.WARNING, "Failed to rollback process claim", e);
+				}
+			}
+			trx.close();
+		}
+	}
+
+	/**
+	 * Release the processing state so a failed or dismissed run cannot block later executions.
+	 * @param ctx context
+	 * @param AD_PInstance_ID process instance
+	 */
+	public static void releaseProcessInstance(Properties ctx, int AD_PInstance_ID) {
+		try {
+			MPInstance pInstance = new MPInstance(ctx, AD_PInstance_ID, null);
+			if (pInstance.get_ID() > 0 && pInstance.isProcessing()) {
+				pInstance.setIsProcessing(false);
+				pInstance.saveEx();
+			}
+		} catch (Exception e) {
+			classLog.log(Level.SEVERE, "Failed to release process instance " + AD_PInstance_ID, e);
+		}
+	}
+
+	private static MPInstancePara[] getParameters(MPInstance pInstance, String trxName) {
+		List<MPInstancePara> list = new Query(pInstance.getCtx(), I_AD_PInstance_Para.Table_Name, "AD_PInstance_ID=?", trxName)
+				.setParameters(pInstance.getAD_PInstance_ID())
+				.setOrderBy("SeqNo, ParameterName")
+				.list();
+		return list.toArray(new MPInstancePara[list.size()]);
+	}
+
+	private static int[] getRecordInfo(JsonObject jsonObject) {
+		int recordId = 0;
+		int tableId = 0;
+		JsonElement recordIdElement = jsonObject.get("record-id");
+		if (recordIdElement != null && recordIdElement.isJsonPrimitive()) {
+			int id = recordIdElement.getAsInt();
+			if (id > 0) {
+				recordId = id;
+				JsonElement tableIdElement = jsonObject.get("table-id");
+				if (tableIdElement != null && tableIdElement.isJsonPrimitive()) {
+					tableId = tableIdElement.getAsInt();
+					if (tableId < 0)
+						tableId = 0;
+				}
+				if (tableId == 0) {
+					JsonElement tableNameElement = jsonObject.get("model-name");
+					if (tableNameElement != null && tableNameElement.isJsonPrimitive()) {
+						MTable table = MTable.get(Env.getCtx(), tableNameElement.getAsString());
+						if (table != null)
+							tableId = table.getAD_Table_ID();
+					}
+				}
+			}
+		}
+		return new int[] {recordId, tableId};
+	}
+
+	/**
 	 * @param process
 	 * @param pInstance
 	 * @param jsonObject process info configs
@@ -170,27 +299,11 @@ public class Process {
 	public static ProcessInfo createProcessInfo(MProcess process, MPInstance pInstance, JsonObject jsonObject) {
 		ProcessInfo processInfo = new ProcessInfo(process.getName(), process.getAD_Process_ID());
 		processInfo.setAD_PInstance_ID(pInstance.getAD_PInstance_ID());
-		JsonElement recordIdElement = jsonObject.get("record-id");
-		if (recordIdElement != null && recordIdElement.isJsonPrimitive()) {
-			int Record_ID = recordIdElement.getAsInt();
-			if (Record_ID > 0) {
-				processInfo.setRecord_ID(Record_ID);
-				JsonElement tableIdElement = jsonObject.get("table-id");
-				int AD_Table_ID = 0;
-				if (tableIdElement != null && tableIdElement.isJsonPrimitive()) {
-					AD_Table_ID = tableIdElement.getAsInt();
-				}
-				if (AD_Table_ID==0) {
-					JsonElement tableNameElement = jsonObject.get("model-name");
-					if (tableNameElement != null && tableNameElement.isJsonPrimitive()) {
-						MTable table = MTable.get(Env.getCtx(), tableNameElement.getAsString());
-						if (table != null)
-							AD_Table_ID = table.getAD_Table_ID();
-					}
-				}
-				if (AD_Table_ID > 0)
-					processInfo.setTable_ID(AD_Table_ID);
-			}
+		int[] recordInfo = getRecordInfo(jsonObject);
+		if (recordInfo[0] > 0) {
+			processInfo.setRecord_ID(recordInfo[0]);
+			if (recordInfo[1] > 0)
+				processInfo.setTable_ID(recordInfo[1]);
 		}
 		if (process.isReport()) {
 			JsonElement reportTypeElement = jsonObject.get("report-type");
